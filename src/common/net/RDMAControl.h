@@ -15,7 +15,32 @@ struct RDMATransmissionRsp {
   SERDE_STRUCT_FIELD(dummy, Void{});
 };
 
-SERDE_SERVICE(RDMAControl, 10) { SERDE_SERVICE_METHOD(apply, 1, RDMATransmissionReq, RDMATransmissionRsp); };
+// Emulation of one-sided RDMA READ/WRITE for TCP transports: the peer that would have posted the
+// RDMA operation sends one of these instead, on the same connection, and this side copies the
+// bytes. addr must lie inside a registered RDMABuf of this process.
+struct RemoteReadReq {
+  SERDE_STRUCT_FIELD(addr, uint64_t{});
+  SERDE_STRUCT_FIELD(length, uint64_t{});
+};
+
+struct RemoteReadRsp {
+  SERDE_STRUCT_FIELD(data, std::string{});
+};
+
+struct RemoteWriteReq {
+  SERDE_STRUCT_FIELD(addr, uint64_t{});
+  SERDE_STRUCT_FIELD(data, std::string_view{});  // points into the request message, valid while it is handled.
+};
+
+struct RemoteWriteRsp {
+  SERDE_STRUCT_FIELD(dummy, Void{});
+};
+
+SERDE_SERVICE(RDMAControl, 10) {
+  SERDE_SERVICE_METHOD(apply, 1, RDMATransmissionReq, RDMATransmissionRsp);
+  SERDE_SERVICE_METHOD(remoteRead, 2, RemoteReadReq, RemoteReadRsp);
+  SERDE_SERVICE_METHOD(remoteWrite, 3, RemoteWriteReq, RemoteWriteRsp);
+};
 
 class RDMATransmissionLimiter {
  public:
@@ -46,6 +71,8 @@ class RDMAControlImpl : public serde::ServiceWrapper<RDMAControlImpl, RDMAContro
             [&] { limiter_->updateMaxConcurrentTransmission(config_.max_concurrent_transmission()); })) {}
 
   CoTryTask<RDMATransmissionRsp> apply(serde::CallContext &, const RDMATransmissionReq &req);
+  CoTryTask<RemoteReadRsp> remoteRead(serde::CallContext &, const RemoteReadReq &req);
+  CoTryTask<RemoteWriteRsp> remoteWrite(serde::CallContext &, const RemoteWriteReq &req);
 
  private:
   const Config &config_;

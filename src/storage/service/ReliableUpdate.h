@@ -28,7 +28,7 @@ class ReliableUpdate {
 
   CoTask<IOResult> update(ServiceRequestContext &requestCtx,
                           UpdateReq &req,
-                          net::IBSocket *ibSocket,
+                          const net::TransportPtr &transport,
                           TargetPtr &target);
 
   Result<Void> cleanUpExpiredClients(const robin_hood::unordered_set<std::string> &activeClients);

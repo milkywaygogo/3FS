@@ -9,6 +9,7 @@
 #include "client/storage/StorageMessenger.h"
 #include "common/net/Server.h"
 #include "common/net/Transport.h"
+#include "common/net/RemoteTransfer.h"
 #include "common/net/ib/IBSocket.h"
 #include "common/net/ib/RDMABuf.h"
 #include "common/utils/Address.h"
@@ -52,6 +53,9 @@ class StorageOperator {
       concurrentRdmaWriteSemaphore_.emplace(ibdev->id(), config.max_concurrent_rdma_writes());
       concurrentRdmaReadSemaphore_.emplace(ibdev->id(), config.max_concurrent_rdma_reads());
     }
+    // transfers emulated over TCP transports share one pair of semaphores.
+    concurrentRdmaWriteSemaphore_.emplace(net::RemoteTransfer::kTcpDeviceId, config.max_concurrent_rdma_writes());
+    concurrentRdmaReadSemaphore_.emplace(net::RemoteTransfer::kTcpDeviceId, config.max_concurrent_rdma_reads());
 
     onConfigUpdated_ = config_.addCallbackGuard([this]() {
       for (auto &[_, semaphore] : concurrentRdmaWriteSemaphore_) {
@@ -71,9 +75,9 @@ class StorageOperator {
                                     const BatchReadReq &req,
                                     serde::CallContext &ctx);
 
-  CoTryTask<WriteRsp> write(ServiceRequestContext &requestCtx, const WriteReq &req, net::IBSocket *ibSocket);
+  CoTryTask<WriteRsp> write(ServiceRequestContext &requestCtx, const WriteReq &req, const net::TransportPtr &transport);
 
-  CoTryTask<UpdateRsp> update(ServiceRequestContext &requestCtx, const UpdateReq &req, net::IBSocket *ibSocket);
+  CoTryTask<UpdateRsp> update(ServiceRequestContext &requestCtx, const UpdateReq &req, const net::TransportPtr &transport);
 
   CoTryTask<QueryLastChunkRsp> queryLastChunk(ServiceRequestContext &requestCtx, const QueryLastChunkReq &req);
 
@@ -102,7 +106,7 @@ class StorageOperator {
 
   CoTask<IOResult> handleUpdate(ServiceRequestContext &requestCtx,
                                 UpdateReq &req,
-                                net::IBSocket *ibSocket,
+                                const net::TransportPtr &transport,
                                 TargetPtr &target);
 
   CoTask<IOResult> doUpdate(ServiceRequestContext &requestCtx,
@@ -110,7 +114,7 @@ class StorageOperator {
                             const UpdateOptions &updateOptions,
                             uint32_t featureFlags,
                             const std::shared_ptr<StorageTarget> &target,
-                            net::IBSocket *ibSocket,
+                            const net::TransportPtr &transport,
                             BufferPool::Buffer &buffer,
                             net::RDMARemoteBuf &remoteBuf,
                             ChunkEngineUpdateJob &chunkEngineJob,

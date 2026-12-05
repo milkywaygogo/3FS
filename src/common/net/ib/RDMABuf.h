@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <deque>
 #include <folly/Likely.h>
+#include <folly/Function.h>
 #include <folly/Range.h>
 #include <folly/Utility.h>
 #include <folly/experimental/coro/Mutex.h>
@@ -134,6 +135,18 @@ class RDMARemoteBuf {
 };
 
 class RDMABufPool;
+
+// Every registered buffer range of this process. A peer that cannot use one-sided RDMA (TCP
+// transport) asks this process to copy from/to an address; the registry is what makes that safe:
+// only ranges inside a currently registered buffer are served, and a buffer cannot be freed while
+// a copy on it is running.
+class RDMABufRegistry {
+ public:
+  static void add(const uint8_t *ptr, size_t len);
+  static void remove(const uint8_t *ptr);
+  // run f while [addr, addr + len) is registered. return false (without running f) if it is not.
+  static bool withRange(uint64_t addr, size_t len, folly::FunctionRef<void()> f);
+};
 
 class RDMABuf {
  public:

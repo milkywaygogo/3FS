@@ -176,23 +176,21 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(ServiceRequestContext &reques
   if (BITFLAGS_CONTAIN(req.featureFlags, FeatureFlags::SEND_DATA_INLINE)) {
     batch.copyToRespBuffer(rsp.inlinebuf.data);
   } else if (!BITFLAGS_CONTAIN(req.featureFlags, FeatureFlags::BYPASS_RDMAXMIT)) {
-    auto ibSocket = ctx.transport()->ibSocket();
-    if (UNLIKELY(ibSocket == nullptr)) {
-      XLOGF(ERR, "batch read no RDMA socket");
-      co_return makeError(StatusCode::kInvalidArg, "batch read no RDMA socket");
-    }
-
     auto waitBatchRecordGuard = storageWaitBatchRecorder.record();
     auto writeBatch = ctx.writeTransmission();
+    if (UNLIKELY(!writeBatch.usable())) {
+      XLOGF(ERR, "batch read no usable transport");
+      co_return makeError(StatusCode::kInvalidArg, "batch read no usable transport");
+    }
     batch.addBufferToBatch(writeBatch);
     waitBatchRecordGuard.report(true);
 
-    auto rdmaSemaphoreIter = concurrentRdmaWriteSemaphore_.find(ibSocket->device()->id());
+    auto rdmaSemaphoreIter = concurrentRdmaWriteSemaphore_.find(writeBatch.deviceId());
     if (rdmaSemaphoreIter == concurrentRdmaWriteSemaphore_.end()) {
       XLOGF(CRITICAL,
             "Cannot find RDMA operation semaphore for IB device #{} {}",
-            ibSocket->device()->id(),
-            ibSocket->device()->name());
+            writeBatch.deviceId(),
+            writeBatch.deviceName());
       co_return makeError(RPCCode::kIBDeviceNotFound);
     }
 
@@ -202,7 +200,7 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(ServiceRequestContext &reques
       co_await writeBatch.applyTransmission(RDMATransmissionReqTimeout);
     }
 
-    auto ibdevTagSet = monitor::instanceTagSet(ibSocket->device()->name());
+    auto ibdevTagSet = monitor::instanceTagSet(writeBatch.deviceName());
     auto waitSemRecordGuard = storageWaitSemRecorder.record(ibdevTagSet);
     SemaphoreGuard guard(rdmaSemaphoreIter->second);
     co_await guard.coWait();
@@ -232,7 +230,7 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(ServiceRequestContext &reques
 
 CoTryTask<WriteRsp> StorageOperator::write(ServiceRequestContext &requestCtx,
                                            const WriteReq &req,
-                                           net::IBSocket *ibSocket) {
+                                           const net::TransportPtr &transport) {
   auto recordGuard = storageReqWriteRecorder.record(monitor::instanceTagSet(std::to_string(req.userInfo.uid)));
 
   XLOGF(DBG1,
@@ -257,7 +255,7 @@ CoTryTask<WriteRsp> StorageOperator::write(ServiceRequestContext &requestCtx,
 
   UpdateReq updateReq{req.payload, {}, req.tag, req.retryCount, req.userInfo, req.featureFlags};
   updateReq.options.fromClient = true;
-  rsp.result = co_await components_.reliableUpdate.update(requestCtx, updateReq, ibSocket, target);
+  rsp.result = co_await components_.reliableUpdate.update(requestCtx, updateReq, transport, target);
   if (LIKELY(bool(rsp.result.lengthInfo))) {
     XLOGF_IF(DFATAL,
              *rsp.result.lengthInfo != req.payload.length,
@@ -283,7 +281,7 @@ CoTryTask<WriteRsp> StorageOperator::write(ServiceRequestContext &requestCtx,
 
 CoTryTask<UpdateRsp> StorageOperator::update(ServiceRequestContext &requestCtx,
                                              const UpdateReq &updateReq,
-                                             net::IBSocket *ibSocket) {
+                                             const net::TransportPtr &transport) {
   auto recordGuard = storageReqUpdateRecorder.record(monitor::instanceTagSet(std::to_string(updateReq.userInfo.uid)));
 
   auto req = updateReq;
@@ -308,9 +306,9 @@ CoTryTask<UpdateRsp> StorageOperator::update(ServiceRequestContext &requestCtx,
   auto target = std::move(*targetResult);
 
   if (req.payload.updateType == UpdateType::REMOVE && req.tag.channel.id == ChannelId{0}) {
-    rsp.result = co_await handleUpdate(requestCtx, req, ibSocket, target);
+    rsp.result = co_await handleUpdate(requestCtx, req, transport, target);
   } else {
-    rsp.result = co_await components_.reliableUpdate.update(requestCtx, req, ibSocket, target);
+    rsp.result = co_await components_.reliableUpdate.update(requestCtx, req, transport, target);
   }
 
   if (LIKELY(bool(rsp.result.lengthInfo))) {
@@ -332,7 +330,7 @@ CoTryTask<UpdateRsp> StorageOperator::update(ServiceRequestContext &requestCtx,
 
 CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx,
                                                UpdateReq &req,
-                                               net::IBSocket *ibSocket,
+                                               const net::TransportPtr &transport,
                                                TargetPtr &target) {
   // 1. get target.
   if (UNLIKELY(req.options.fromClient && !target->isHead)) {
@@ -396,7 +394,7 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
                                         req.options,
                                         req.featureFlags,
                                         target->storageTarget,
-                                        ibSocket,
+                                        transport,
                                         buffer,
                                         remoteBuf,
                                         chunkEngineJob,
@@ -523,7 +521,7 @@ CoTask<IOResult> StorageOperator::doUpdate(ServiceRequestContext &requestCtx,
                                            const UpdateOptions &updateOptions,
                                            uint32_t featureFlags,
                                            const std::shared_ptr<StorageTarget> &target,
-                                           net::IBSocket *ibSocket,
+                                           const net::TransportPtr &transport,
                                            BufferPool::Buffer &buffer,
                                            net::RDMARemoteBuf &remoteBuf,
                                            ChunkEngineUpdateJob &chunkEngineJob,
@@ -542,8 +540,9 @@ CoTask<IOResult> StorageOperator::doUpdate(ServiceRequestContext &requestCtx,
     }
     job.state().data = updateIO.inlinebuf.data.data();
   } else if (updateIO.isWrite()) {
-    if (UNLIKELY(ibSocket == nullptr)) {
-      auto msg = fmt::format("update no RDMA socket, io: {}", updateIO);
+    net::RemoteTransfer readBatch(transport, IBV_WR_RDMA_READ);
+    if (UNLIKELY(!readBatch.usable())) {
+      auto msg = fmt::format("update no usable transport, io: {}", updateIO);
       XLOG(ERR, msg);
       co_return makeError(StatusCode::kInvalidArg, std::move(msg));
     }
@@ -563,23 +562,22 @@ CoTask<IOResult> StorageOperator::doUpdate(ServiceRequestContext &requestCtx,
     job.state().data = allocateResult->ptr();
     remoteBuf = allocateResult->toRemoteBuf();
     if (!BITFLAGS_CONTAIN(featureFlags, FeatureFlags::BYPASS_RDMAXMIT)) {
-      auto readBatch = ibSocket->rdmaReadBatch();
       auto batchAddResult = readBatch.add(updateIO.rdmabuf, std::move(*allocateResult));
       if (UNLIKELY(!batchAddResult)) {
         XLOGF(ERR, "write add to batch failed, req {}, error {}", updateIO, batchAddResult.error());
         co_return makeError(batchAddResult.error());
       }
 
-      auto rdmaSemaphoreIter = concurrentRdmaReadSemaphore_.find(ibSocket->device()->id());
+      auto rdmaSemaphoreIter = concurrentRdmaReadSemaphore_.find(readBatch.deviceId());
       if (rdmaSemaphoreIter == concurrentRdmaReadSemaphore_.end()) {
         auto msg = fmt::format("Cannot find RDMA operation semaphore for IB device #{} {}",
-                               ibSocket->device()->id(),
-                               ibSocket->device()->name());
+                               readBatch.deviceId(),
+                               readBatch.deviceName());
         XLOG(CRITICAL, msg);
         co_return makeError(RPCCode::kIBDeviceNotFound, std::move(msg));
       }
 
-      auto ibdevTagSet = monitor::instanceTagSet(ibSocket->device()->name());
+      auto ibdevTagSet = monitor::instanceTagSet(readBatch.deviceName());
       auto waitSemRecordGuard = storageWriteWaitSemRecorder.record(ibdevTagSet);
       SemaphoreGuard guard(rdmaSemaphoreIter->second);
       co_await guard.coWait();
@@ -780,7 +778,7 @@ CoTask<IOResult> StorageOperator::doTruncate(ServiceRequestContext &requestCtx,
   }
   auto target = std::move(*targetResult);
 
-  auto updateRes = co_await components_.reliableUpdate.update(requestCtx, updateReq, nullptr /*ibSocket*/, target);
+  auto updateRes = co_await components_.reliableUpdate.update(requestCtx, updateReq, nullptr /*transport*/, target);
 
   XLOGF_IF(ERR,
            updateRes.lengthInfo.hasError(),
@@ -834,9 +832,9 @@ CoTask<IOResult> StorageOperator::doRemove(ServiceRequestContext &requestCtx,
   IOResult updateRes;
 
   if (op.tag.channel.id == ChannelId{0}) {
-    updateRes = co_await handleUpdate(requestCtx, updateReq, nullptr /*ibSocket*/, target);
+    updateRes = co_await handleUpdate(requestCtx, updateReq, nullptr /*transport*/, target);
   } else {
-    updateRes = co_await components_.reliableUpdate.update(requestCtx, updateReq, nullptr /*ibSocket*/, target);
+    updateRes = co_await components_.reliableUpdate.update(requestCtx, updateReq, nullptr /*transport*/, target);
   }
 
   XLOGF_IF(ERR,

@@ -19,6 +19,12 @@ struct RDMAControlService : serde::ServiceWrapper<RDMAControlService, RDMAContro
     auto result = co_await RDMAControl<>::apply(clientCtx, req);
     co_return result;
   }
+  CoTryTask<RemoteReadRsp> remoteRead(serde::CallContext &, const RemoteReadReq &) {
+    co_return makeError(StatusCode::kNotImplemented);
+  }
+  CoTryTask<RemoteWriteRsp> remoteWrite(serde::CallContext &, const RemoteWriteReq &) {
+    co_return makeError(StatusCode::kNotImplemented);
+  }
 };
 
 TEST(TestRDMAControl, Normal) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/net/RemoteTransfer.h"
 #include "common/net/Transport.h"
 #include "common/net/ib/IBSocket.h"
 #include "common/serde/MessagePacket.h"
@@ -95,7 +96,7 @@ class CallContext {
    public:
     RDMATransmission(CallContext &ctx, ibv_wr_opcode opcode)
         : ctx_(ctx),
-          batch_(ctx_.tr_->ibSocket(), opcode) {}
+          batch_(ctx_.tr_, opcode) {}
 
     Result<Void> add(const net::RDMARemoteBuf &remoteBuf, net::RDMABuf localBuf) {
       return batch_.add(remoteBuf, localBuf);
@@ -105,9 +106,13 @@ class CallContext {
 
     CoTryTask<void> post() { return batch_.post(); }
 
+    bool usable() const { return batch_.usable(); }
+    uint8_t deviceId() const { return batch_.deviceId(); }
+    std::string deviceName() const { return batch_.deviceName(); }
+
    private:
     CallContext &ctx_;
-    net::IBSocket::RDMAReqBatch batch_;
+    net::RemoteTransfer batch_;
   };
 
   RDMATransmission readTransmission() { return RDMATransmission{*this, IBV_WR_RDMA_READ}; }

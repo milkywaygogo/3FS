@@ -4,8 +4,10 @@
 #include <folly/experimental/coro/Mutex.h>
 #include <folly/experimental/coro/Timeout.h>
 #include <folly/logging/xlog.h>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unistd.h>
 #include <utility>
 
@@ -17,6 +19,57 @@ namespace hf3fs::net {
 
 namespace {
 monitor::CountRecorder rdmaBufMem("common.ib.rdma_buf_mem", {}, false);
+}
+
+/** RDMABufRegistry */
+namespace {
+struct Registry {
+  struct Range {
+    size_t len;
+    size_t refs;
+  };
+  std::shared_mutex mutex;
+  std::map<uint64_t, Range> ranges;
+
+  static Registry &instance() {
+    static auto *registry = new Registry;  // never destroyed: buffers may be freed during exit.
+    return *registry;
+  }
+};
+}  // namespace
+
+void RDMABufRegistry::add(const uint8_t *ptr, size_t len) {
+  auto &r = Registry::instance();
+  std::unique_lock lock(r.mutex);
+  auto [it, inserted] = r.ranges.try_emplace((uint64_t)ptr, Registry::Range{len, 1});
+  if (!inserted) {
+    it->second.len = std::max(it->second.len, len);
+    ++it->second.refs;
+  }
+}
+
+void RDMABufRegistry::remove(const uint8_t *ptr) {
+  auto &r = Registry::instance();
+  std::unique_lock lock(r.mutex);
+  auto it = r.ranges.find((uint64_t)ptr);
+  if (it != r.ranges.end() && --it->second.refs == 0) {
+    r.ranges.erase(it);
+  }
+}
+
+bool RDMABufRegistry::withRange(uint64_t addr, size_t len, folly::FunctionRef<void()> f) {
+  auto &r = Registry::instance();
+  std::shared_lock lock(r.mutex);
+  auto it = r.ranges.upper_bound(addr);
+  if (it == r.ranges.begin()) {
+    return false;
+  }
+  --it;
+  if (addr + len < addr || addr + len > it->first + it->second.len) {
+    return false;
+  }
+  f();
+  return true;
 }
 
 /** RDMABuf */
@@ -55,6 +108,9 @@ RDMABuf::Inner::~Inner() {
     if (mr) {
       dev->deregMemory(mr);
     }
+  }
+  if (ptr_) {
+    RDMABufRegistry::remove(ptr_);  // no-op if registerMemory() never completed.
   }
   if (ptr_ && !userBuffer_) {
     rdmaBufMem.addSample(-capacity_);
@@ -121,6 +177,7 @@ int RDMABuf::Inner::registerMemory() {
     }
     mrs_[dev->id()] = mr;
   }
+  RDMABufRegistry::add(ptr_, capacity_);
 
   XLOGF(DBG, "RDMABuf registered, ptr {}, capacity {}", (void *)ptr_, capacity_);
   return 0;
