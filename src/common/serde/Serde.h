@@ -78,6 +78,10 @@ constexpr inline bool is_field_infos<std::tuple<Ts...>> = (requires { is_field_i
 template <typename T>
 concept SerdeType = bool(refl::Helper::Size<T>) && is_field_infos<refl::Helper::FieldInfoList<T>>;
 
+// A vector of raw bytes: serialized as one block (varint length + bytes).
+template <class T>
+concept IsByteVector = std::is_same_v<T, std::vector<uint8_t>> || std::is_same_v<T, std::vector<char>>;
+
 template <typename T>
 concept SerdeCopyable =
     std::is_same_v<T, bool> || std::is_integral_v<T> || std::is_floating_point_v<T> || std::is_enum_v<T> || requires {
@@ -329,6 +333,10 @@ inline void serialize(auto &&o, Out<O> &out) {
   } else if constexpr (is_generic_pair_v<T> && isBinaryOut) {
     serialize(o.second, out);
     serialize(o.first, out);
+  } else if constexpr (isBinaryOut && IsByteVector<T>) {
+    // Same bytes on the wire as the element-wise branch below, written with one copy instead of
+    // one call per byte. Inline file data (storage::UInt8Vector) takes this path.
+    out.value(o);
   } else if constexpr (Container<T> && isBinaryOut) {
     out.arrayBegin();
     if constexpr (requires { o.rbegin(); }) {
@@ -581,6 +589,11 @@ inline Result<Void> deserialize(auto &o, auto &&in) requires is_specialization<s
   } else if constexpr (is_generic_pair_v<T> && isBinaryIn) {
     RETURN_AND_LOG_ON_ERROR(deserialize(o.first, in));
     RETURN_AND_LOG_ON_ERROR(deserialize(o.second, in));
+    return Void{};
+  } else if constexpr (isBinaryIn && IsByteVector<T>) {
+    auto result = in.parseString();  // varint length followed by the bytes, like the element-wise branch below.
+    RETURN_AND_LOG_ON_ERROR(result);
+    o.assign(result->begin(), result->end());
     return Void{};
   } else if constexpr (Container<T> && isBinaryIn) {
     Varint64 size = 0;

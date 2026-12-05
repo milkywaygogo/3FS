@@ -942,5 +942,31 @@ TEST(TestSerde, UserBufferAllocator) {
   ASSERT_EQ(ser, der);
 }
 
+// Byte vectors are serialized as one block. The bytes on the wire must stay what the generic
+// element-wise container encoding produces (which other integer vectors still use), so old and
+// new binaries understand each other.
+TEST(TestSerde, ByteVectorBlock) {
+  std::vector<uint8_t> bytes(100000);
+  std::vector<int8_t> same(bytes.size());  // not a byte vector for serde: element-wise path.
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    bytes[i] = uint8_t(i * 131 + (i >> 8));
+    same[i] = int8_t(bytes[i]);
+  }
+  auto out = serde::serialize(bytes);
+  ASSERT_EQ(out, serde::serialize(same));
+
+  std::vector<uint8_t> des;
+  ASSERT_OK(serde::deserialize(des, out));
+  ASSERT_EQ(bytes, des);
+
+  std::vector<int8_t> desSame;
+  ASSERT_OK(serde::deserialize(desSame, out));
+  ASSERT_EQ(same, desSame);
+
+  std::vector<uint8_t> empty, desEmpty{1, 2, 3};
+  ASSERT_OK(serde::deserialize(desEmpty, serde::serialize(empty)));
+  ASSERT_TRUE(desEmpty.empty());
+}
+
 }  // namespace
 }  // namespace hf3fs::test
