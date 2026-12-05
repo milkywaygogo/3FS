@@ -8,6 +8,7 @@
 #include <folly/io/coro/Transport.h>
 #include <folly/logging/xlog.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 
@@ -154,6 +155,15 @@ Result<Void> TcpSocket::init(bool isDomainSocket /* = false */) {
   }
   peerAddr_.ip = addr.sin_addr.s_addr;
   peerAddr_.port = ntohs(addr.sin_port);
+
+  // RPC messages are written whole, and a request is often followed by nothing until its response
+  // arrives. With Nagle's algorithm the last partial segment of a message waits for the peer's
+  // (delayed) ACK, which adds up to 40 ms to every call that does not fill a segment exactly.
+  int nodelay = 1;
+  ret = ::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+  if (UNLIKELY(ret == -1)) {
+    XLOGF(WARN, "::setsockopt({}, TCP_NODELAY) failed: errno {}", fd_, errno);
+  }
 
   return Void{};
 }
